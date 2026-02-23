@@ -1,0 +1,936 @@
+#!/usr/bin/env bash
+# Emon's Runners - Automated Jira-to-PR workflow CLI
+#
+# Usage: runner <command> [options]
+#
+# Commands:
+#   scan      Fetch and select Jira tickets
+#   work      Full lifecycle: ticket -> implementation -> PR
+#   work-all  Fetch ALL unassigned TODO tickets and work on them in parallel
+#   status    Show in-progress work
+#   config    Manage configuration
+#   daemon    Scheduled ticket scanning
+#   run-queue Process queued tickets
+#   cleanup   Remove stale worktrees and state
+#   sessions  List/kill tmux runner sessions
+#   crab      Launch the crab tracker
+#   version   Show version
+
+set -euo pipefail
+
+#==============================================================================
+# Bootstrap
+#==============================================================================
+_resolve_symlink() {
+    local target="$1"
+    while [[ -L "$target" ]]; do
+        local dir="$(cd "$(dirname "$target")" && pwd)"
+        target="$(readlink "$target")"
+        [[ "$target" != /* ]] && target="$dir/$target"
+    done
+    echo "$(cd "$(dirname "$target")" && pwd)"
+}
+RUNNER_DIR="$(_resolve_symlink "${BASH_SOURCE[0]}")"
+
+# Source all library modules
+source "${RUNNER_DIR}/lib/common.sh"
+source "${RUNNER_DIR}/lib/config.sh"
+source "${RUNNER_DIR}/lib/jira.sh"
+source "${RUNNER_DIR}/lib/display.sh"
+source "${RUNNER_DIR}/lib/worktree.sh"
+source "${RUNNER_DIR}/lib/claude.sh"
+source "${RUNNER_DIR}/lib/verify.sh"
+source "${RUNNER_DIR}/lib/git-ops.sh"
+source "${RUNNER_DIR}/lib/pr.sh"
+source "${RUNNER_DIR}/lib/state.sh"
+source "${RUNNER_DIR}/lib/plugins.sh"
+source "${RUNNER_DIR}/lib/tmux.sh"
+
+#==============================================================================
+# Usage
+#==============================================================================
+usage() {
+    cat <<EOF
+${BOLD}Emon's Runners${RESET} v${RUNNER_VERSION} - Automated Jira-to-PR workflow
+
+${BOLD}USAGE${RESET}
+    runner <command> [options]
+
+${BOLD}COMMANDS${RESET}
+    scan          Fetch and select Jira tickets interactively
+    work <ID>     Full lifecycle: ticket -> implementation -> PR
+    work-all      Fetch ALL unassigned TODO tickets and work on them in parallel
+    status        Show all in-progress work
+    config        Manage configuration (init, set, get, list)
+    daemon        Run scheduled ticket scanning
+    run-queue     Process queued tickets (supports --parallel N)
+    cleanup       Remove stale worktrees and state
+    sessions      List/kill tmux runner sessions
+    crab          Launch the crab tracker
+    version       Show version information
+
+${BOLD}EXAMPLES${RESET}
+    runner config init
+    runner scan --limit 10
+    runner work PAI-123
+    runner work PAI-123 --skip-pr --skip-cleanup
+    runner work-all
+    runner work-all --limit 5 --skip-verify --yes
+    runner work-all --jql "project = PAI AND status = 'TO DO' AND priority = High"
+    runner status
+    runner run-queue --parallel 3
+    runner daemon --interval 1800 --notify
+    runner sessions
+    runner crab
+    runner cleanup
+
+${BOLD}ENVIRONMENT${RESET}
+    RUNNER_HOME       Config directory (default: ~/.emons-runners)
+    RUNNER_DEBUG      Enable debug logging (set to 1)
+    RUNNER_JIRA_*     Override any config via env vars
+EOF
+}
+
+#==============================================================================
+# Command: scan
+#==============================================================================
+cmd_scan() {
+    local status="" assignee="" priority="" limit="20" json_output=false auto_work=false jql=""
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --status)     status="$2"; shift 2 ;;
+            --assignee)   assignee="$2"; shift 2 ;;
+            --priority)   priority="$2"; shift 2 ;;
+            --limit)      limit="$2"; shift 2 ;;
+            --json)       json_output=true; shift ;;
+            --auto-work)  auto_work=true; shift ;;
+            --jql)        jql="$2"; shift 2 ;;
+            *)            die "Unknown option: $1" ;;
+        esac
+    done
+
+    config_validate || exit 1
+
+    # Build JQL if not provided directly
+    if [[ -z "$jql" ]]; then
+        local project_key
+        project_key=$(config_get "jira.project_key")
+        jql="project = ${project_key}"
+
+        if [[ -n "$status" ]]; then
+            jql+=" AND status = '${status}'"
+        else
+            jql+=" AND status = 'Open' AND sprint in openSprints()"
+        fi
+
+        if [[ -n "$assignee" ]]; then
+            jql+=" AND assignee = '${assignee}'"
+        else
+            jql+=" AND assignee is EMPTY"
+        fi
+
+        if [[ -n "$priority" ]]; then
+            jql+=" AND priority = '${priority}'"
+        fi
+
+        jql+=" ORDER BY priority DESC"
+    fi
+
+    log_step "SCAN" "Searching Jira: $jql"
+
+    local response
+    response=$(jira_search_issues "$jql" "$limit") || die "Failed to fetch tickets from Jira"
+
+    local total
+    total=$(jira_issue_count "$response")
+
+    if (( total == 0 )); then
+        log_info "No tickets found matching the criteria"
+        return 0
+    fi
+
+    log_info "Found $total ticket(s)"
+
+    if [[ "$json_output" == "true" ]]; then
+        echo "$response" | jq '.issues'
+        return 0
+    fi
+
+    # Display table
+    local issues_tsv
+    issues_tsv=$(jira_parse_issues_table "$response")
+
+    display_table "Jira Tickets" "$issues_tsv"
+
+    # Interactive selection
+    local selected
+    selected=$(select_issues_fzf "$issues_tsv") || {
+        log_info "No tickets selected"
+        return 0
+    }
+
+    if [[ -z "$selected" ]]; then
+        log_info "No tickets selected"
+        return 0
+    fi
+
+    echo ""
+    log_info "Selected tickets:"
+    echo "$selected" | while read -r key; do
+        [[ -n "$key" ]] && echo "  - $key"
+    done
+
+    if [[ "$auto_work" == "true" ]]; then
+        echo ""
+        log_info "Processing selected tickets..."
+        echo "$selected" | while read -r key; do
+            [[ -n "$key" ]] || continue
+            cmd_work "$key"
+        done
+    else
+        # Ask what to do with selected tickets
+        echo ""
+        echo -e "${BOLD}What would you like to do?${RESET}" >&2
+        echo -e "  ${CYAN}1)${RESET} Work on them now (run full lifecycle)" >&2
+        echo -e "  ${CYAN}2)${RESET} Queue for later (add to work queue)" >&2
+        echo -e "  ${CYAN}3)${RESET} Nothing (just listing)" >&2
+        echo "" >&2
+        read -r -p "$(echo -e "${YELLOW}Action [1]: ${RESET}")" action
+        action="${action:-1}"
+
+        case "$action" in
+            1)
+                echo "$selected" | while read -r key; do
+                    [[ -n "$key" ]] || continue
+                    cmd_work "$key"
+                done
+                ;;
+            2)
+                echo "$selected" | while read -r key; do
+                    [[ -n "$key" ]] || continue
+                    queue_add "$key" ""
+                    log_info "Queued: $key"
+                done
+                log_success "Tickets added to queue. Run 'runner run-queue' to process."
+                ;;
+            3)
+                log_info "Done."
+                ;;
+        esac
+    fi
+}
+
+#==============================================================================
+# Command: work
+#==============================================================================
+cmd_work() {
+    local jira_id="${1:-}"
+    shift || true
+
+    local skip_verify=false skip_pr=false skip_cleanup=false interactive=false
+    local base_branch="" max_turns="" model="" resume=false in_tmux=false
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --skip-verify)   skip_verify=true; shift ;;
+            --skip-pr)       skip_pr=true; shift ;;
+            --skip-cleanup)  skip_cleanup=true; shift ;;
+            --interactive)   interactive=true; shift ;;
+            --base-branch)   base_branch="$2"; shift 2 ;;
+            --max-turns)     max_turns="$2"; shift 2 ;;
+            --model)         model="$2"; shift 2 ;;
+            --resume)        resume=true; shift ;;
+            --in-tmux)       in_tmux=true; shift ;;
+            *)               die "Unknown option: $1" ;;
+        esac
+    done
+
+    if [[ -z "$jira_id" ]]; then
+        die "Usage: runner work <JIRA-ID> [options]"
+    fi
+
+    # If not already inside a tmux session, wrap the work in one
+    if [[ "$in_tmux" != "true" ]] && command -v tmux &>/dev/null; then
+        local session_name
+        session_name=$(tmux_session_name "$jira_id")
+
+        # Collect all flags to forward
+        local -a forward_flags=("--in-tmux")
+        [[ "$skip_verify" == "true" ]] && forward_flags+=("--skip-verify")
+        [[ "$skip_pr" == "true" ]] && forward_flags+=("--skip-pr")
+        [[ "$skip_cleanup" == "true" ]] && forward_flags+=("--skip-cleanup")
+        [[ "$interactive" == "true" ]] && forward_flags+=("--interactive")
+        [[ -n "$base_branch" ]] && forward_flags+=("--base-branch" "$base_branch")
+        [[ -n "$max_turns" ]] && forward_flags+=("--max-turns" "$max_turns")
+        [[ -n "$model" ]] && forward_flags+=("--model" "$model")
+        [[ "$resume" == "true" ]] && forward_flags+=("--resume")
+
+        log_info "Launching tmux session: $session_name"
+        tmux_create_session "$session_name" \
+            "${RUNNER_DIR}/runner work ${jira_id} ${forward_flags[*]}"
+        log_success "Runner session started: $session_name"
+        log_info "Attach with: tmux attach -t $session_name"
+        return 0
+    fi
+
+    config_validate || exit 1
+    check_dependencies
+
+    local repo_root
+    repo_root=$(ensure_repo_root)
+
+    if [[ -z "$base_branch" ]]; then
+        base_branch=$(config_get "git.base_branch")
+    fi
+
+    # Load plugins
+    plugins_load
+
+    log_header "Working on $jira_id"
+
+    # Check for resume
+    if [[ "$resume" == "true" ]] && state_exists "$jira_id"; then
+        local last_stage
+        last_stage=$(state_get_stage "$jira_id")
+        local worktree_path
+        worktree_path=$(state_get "$jira_id" "worktree_path")
+        log_info "Resuming from stage: $last_stage"
+        log_info "Worktree: $worktree_path"
+    else
+        resume=false
+    fi
+
+    # Step 1: Fetch ticket details
+    if [[ "$resume" == "false" ]] || [[ "$(state_get_stage "$jira_id")" == "initialized" ]]; then
+        log_step "1/10" "Fetching ticket details from Jira"
+        local issue_data
+        issue_data=$(jira_get_issue "$jira_id") || die "Failed to fetch ticket $jira_id"
+
+        local ticket_summary ticket_description
+        ticket_summary=$(echo "$issue_data" | jq -r '.fields.summary // "No summary"')
+        ticket_description=$(jira_get_issue_description "$jira_id" "$issue_data")
+
+        display_issue_detail "$issue_data"
+
+        # Run post_analyze hooks
+        run_hooks "post_analyze" "$jira_id" "$ticket_summary" "$ticket_description"
+
+        if [[ "$interactive" == "true" ]]; then
+            confirm "Proceed with implementation?" "y" || {
+                log_info "Aborted by user"
+                return 0
+            }
+        fi
+    fi
+
+    # Re-fetch if resuming (need the variables)
+    if [[ "$resume" == "true" ]]; then
+        local issue_data
+        issue_data=$(jira_get_issue "$jira_id") || die "Failed to fetch ticket $jira_id"
+        local ticket_summary ticket_description
+        ticket_summary=$(echo "$issue_data" | jq -r '.fields.summary // "No summary"')
+        ticket_description=$(jira_get_issue_description "$jira_id" "$issue_data")
+    fi
+
+    # Step 2: Create worktree
+    local slug
+    slug=$(slugify "$ticket_summary")
+    local branch_name="feature/${jira_id}-${slug}"
+    local worktree_suffix="${jira_id}-${slug}"
+
+    local worktree_path
+    if [[ "$resume" == "true" ]] && [[ -n "$(state_get "$jira_id" "worktree_path" 2>/dev/null)" ]]; then
+        worktree_path=$(state_get "$jira_id" "worktree_path")
+        if [[ ! -d "$worktree_path" ]]; then
+            log_warn "Resume worktree missing, recreating"
+            resume=false
+        fi
+    fi
+
+    if [[ "$resume" == "false" ]] || [[ ! -d "${worktree_path:-/nonexistent}" ]]; then
+        log_step "2/10" "Creating worktree"
+        worktree_path=$(worktree_create_locked "$repo_root" "$branch_name" "$worktree_suffix" "$base_branch")
+
+        # Initialize state
+        state_create "$jira_id" "$branch_name" "$worktree_path"
+
+        # Register cleanup trap
+        if [[ "$skip_cleanup" != "true" ]]; then
+            register_cleanup "worktree_remove '$repo_root' '$worktree_path' 2>/dev/null || true"
+            register_cleanup "state_remove '$jira_id' 2>/dev/null || true"
+        fi
+    fi
+
+    # Step 3: Copy env files (done by worktree_create)
+    log_step "3/10" "Environment configured"
+
+    # Step 4: Install dependencies
+    local current_stage
+    current_stage=$(state_get_stage "$jira_id" 2>/dev/null || echo "initialized")
+
+    if [[ "$current_stage" == "initialized" || "$current_stage" == "" ]]; then
+        log_step "4/10" "Installing dependencies"
+        worktree_install_deps "$worktree_path"
+        state_update_stage "$jira_id" "deps_installed"
+    fi
+
+    # Step 5: Transition Jira to In Progress
+    current_stage=$(state_get_stage "$jira_id" 2>/dev/null || echo "deps_installed")
+
+    if [[ "$current_stage" == "deps_installed" ]]; then
+        log_step "5/10" "Transitioning ticket to In Progress"
+        jira_transition_issue "$jira_id" "In Progress" 2>/dev/null || {
+            log_warn "Could not transition $jira_id (may already be in progress)"
+        }
+        state_update_stage "$jira_id" "in_progress"
+    fi
+
+    # Step 6: Build prompt and invoke Claude
+    current_stage=$(state_get_stage "$jira_id" 2>/dev/null || echo "in_progress")
+
+    if [[ "$current_stage" == "in_progress" || "$current_stage" == "deps_installed" ]]; then
+        log_step "6/10" "Building implementation prompt"
+        local prompt
+        prompt=$(build_implementation_prompt "$jira_id" "$ticket_summary" "$ticket_description")
+
+        # Run pre_implement hooks
+        run_hooks "pre_implement" "$jira_id" "$worktree_path"
+
+        state_update_stage "$jira_id" "implementing"
+        claude_implement "$worktree_path" "$prompt" "$model" "$max_turns" || {
+            state_update "$jira_id" "error" "Claude implementation failed"
+            state_update_stage "$jira_id" "failed"
+            die "Claude implementation failed for $jira_id"
+        }
+
+        # Run post_implement hooks
+        run_hooks "post_implement" "$jira_id" "$worktree_path"
+
+        state_update_stage "$jira_id" "implemented"
+    fi
+
+    # Step 7: Verification
+    current_stage=$(state_get_stage "$jira_id" 2>/dev/null || echo "implemented")
+
+    if [[ "$current_stage" == "implemented" || "$current_stage" == "verifying" || "$current_stage" == "verify_failed" ]] && [[ "$skip_verify" != "true" ]]; then
+        log_step "7/10" "Running verification"
+        state_update_stage "$jira_id" "verifying"
+
+        local verify_errors=""
+        local retries=0
+        local max_retries=2
+
+        while (( retries <= max_retries )); do
+            verify_errors=$(verify_implementation "$worktree_path" 2>&1) && break
+
+            retries=$((retries + 1))
+            if (( retries <= max_retries )); then
+                log_warn "Verification failed (attempt $retries/$max_retries), retrying with Claude..."
+                claude_retry_with_errors "$worktree_path" "$prompt" "$verify_errors" "$model" "$max_turns" || true
+            else
+                log_error "Verification failed after $max_retries retries"
+                state_update "$jira_id" "error" "Verification failed after retries"
+                state_update_stage "$jira_id" "verify_failed"
+                die "Verification failed for $jira_id"
+            fi
+        done
+
+        state_update_stage "$jira_id" "verified"
+    elif [[ "$skip_verify" == "true" ]]; then
+        log_step "7/10" "Skipping verification (--skip-verify)"
+        state_update_stage "$jira_id" "verified"
+    fi
+
+    # Step 8: Commit
+    current_stage=$(state_get_stage "$jira_id" 2>/dev/null || echo "verified")
+
+    if [[ "$current_stage" == "verified" ]]; then
+        log_step "8/10" "Committing changes"
+        git_commit_changes "$worktree_path" "$jira_id" "$ticket_summary"
+        state_update_stage "$jira_id" "committed"
+    fi
+
+    # Step 9: Push and create PR
+    current_stage=$(state_get_stage "$jira_id" 2>/dev/null || echo "committed")
+
+    if [[ "$current_stage" == "committed" ]] && [[ "$skip_pr" != "true" ]]; then
+        log_step "9/10" "Pushing branch and creating PR"
+
+        # Run pre_pr hooks
+        run_hooks "pre_pr" "$jira_id" "$worktree_path"
+
+        git_push_branch "$worktree_path" "$branch_name"
+
+        local pr_url
+        pr_url=$(pr_create "$worktree_path" "$jira_id" "$ticket_summary" "$ticket_description" "$base_branch") || {
+            state_update_stage "$jira_id" "push_failed"
+            die "Failed to create PR for $jira_id"
+        }
+
+        state_update "$jira_id" "pr_url" "$pr_url"
+        state_update_stage "$jira_id" "pr_created"
+
+        # Update Jira
+        jira_transition_issue "$jira_id" "PR" 2>/dev/null || log_warn "Could not transition $jira_id to PR"
+        jira_add_comment "$jira_id" "PR created: ${pr_url}" 2>/dev/null || log_warn "Could not add PR comment to $jira_id"
+    elif [[ "$skip_pr" == "true" ]]; then
+        log_step "9/10" "Skipping PR creation (--skip-pr)"
+    fi
+
+    # Step 10: Cleanup
+    if [[ "$skip_cleanup" != "true" ]]; then
+        log_step "10/10" "Cleaning up worktree"
+        # Remove cleanup traps since we're doing it intentionally
+        _CLEANUP_TASKS=()
+        worktree_remove "$repo_root" "$worktree_path"
+        state_remove "$jira_id"
+    else
+        log_step "10/10" "Skipping cleanup (--skip-cleanup)"
+    fi
+
+    echo ""
+    log_success "Completed work on $jira_id"
+
+    if [[ -n "${pr_url:-}" ]]; then
+        echo -e "  ${BOLD}PR:${RESET} ${pr_url}"
+    fi
+    echo ""
+}
+
+#==============================================================================
+# Command: work-all
+# Fetch all unassigned TODO tickets and work on all of them in parallel.
+# Each ticket worker runs in a tmux session.
+#==============================================================================
+cmd_work_all() {
+    local limit="50" jql="" yes=false
+    local -a work_flags=()
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --limit)        limit="$2"; shift 2 ;;
+            --jql)          jql="$2"; shift 2 ;;
+            --yes|-y)       yes=true; shift ;;
+            --skip-verify)  work_flags+=("--skip-verify"); shift ;;
+            --skip-pr)      work_flags+=("--skip-pr"); shift ;;
+            --skip-cleanup) work_flags+=("--skip-cleanup"); shift ;;
+            --base-branch)  work_flags+=("--base-branch" "$2"); shift 2 ;;
+            --max-turns)    work_flags+=("--max-turns" "$2"); shift 2 ;;
+            --model)        work_flags+=("--model" "$2"); shift 2 ;;
+            *)              die "Unknown option: $1" ;;
+        esac
+    done
+
+    config_validate || exit 1
+    check_dependencies
+
+    # Build JQL for unassigned TODO tickets
+    if [[ -z "$jql" ]]; then
+        local project_key
+        project_key=$(config_get "jira.project_key")
+        jql="project = ${project_key} AND status = 'Open' AND assignee is EMPTY AND sprint in openSprints() ORDER BY priority DESC"
+    fi
+
+    log_step "WORK-ALL" "Fetching TODO tickets: $jql"
+
+    local response
+    response=$(jira_search_issues "$jql" "$limit") || die "Failed to fetch tickets from Jira"
+
+    local total
+    total=$(jira_issue_count "$response")
+
+    if (( total == 0 )); then
+        log_info "No TODO tickets found matching the criteria"
+        return 0
+    fi
+
+    log_info "Found $total ticket(s)"
+
+    local issues_tsv
+    issues_tsv=$(jira_parse_issues_table "$response")
+    display_table "Tickets to Process in Parallel" "$issues_tsv"
+
+    # Collect ticket keys
+    local -a keys=()
+    while IFS= read -r key; do
+        [[ -n "$key" ]] && keys+=("$key")
+    done < <(jira_parse_issue_keys "$response")
+
+    echo ""
+    log_info "Will launch ${#keys[@]} parallel worker(s) in tmux sessions"
+    log_info "Each worker logs to: ${RUNNER_HOME}/logs/<TICKET>.log"
+
+    if [[ "$yes" != "true" ]]; then
+        confirm "Proceed with parallel implementation of all ${#keys[@]} ticket(s)?" "y" || {
+            log_info "Aborted by user"
+            return 0
+        }
+    fi
+
+    # Prepare logs directory
+    local logs_dir="${RUNNER_HOME}/logs"
+    ensure_dir "$logs_dir"
+
+    echo ""
+    log_header "Launching parallel workers"
+
+    for key in "${keys[@]}"; do
+        # Each ticket gets its own tmux session via cmd_work
+        cmd_work "$key" "${work_flags[@]}"
+    done
+
+    echo ""
+    log_info "All workers launched in tmux sessions."
+    log_info "View sessions: runner sessions"
+    log_info "Track crabs:   runner crab"
+    echo ""
+}
+
+#==============================================================================
+# Command: status
+#==============================================================================
+cmd_status() {
+    config_init_dirs
+    display_status_table "$STATE_DIR"
+
+    # Show queue status
+    if [[ -f "$QUEUE_FILE" ]]; then
+        local pending
+        pending=$(jq '[.[] | select(.status == "pending")] | length' "$QUEUE_FILE")
+        local processing
+        processing=$(jq '[.[] | select(.status == "processing")] | length' "$QUEUE_FILE")
+
+        if (( pending > 0 || processing > 0 )); then
+            echo -e "${BOLD}Queue${RESET}"
+            echo "  Pending: $pending  Processing: $processing"
+            echo ""
+        fi
+    fi
+
+    # Show tmux sessions
+    if command -v tmux &>/dev/null; then
+        local sessions
+        sessions=$(tmux_list_sessions 2>/dev/null || true)
+        if [[ -n "$sessions" ]]; then
+            echo -e "${BOLD}Runner Sessions${RESET}"
+            echo "$sessions" | while read -r line; do
+                echo "  $line"
+            done
+            echo ""
+        fi
+    fi
+}
+
+#==============================================================================
+# Command: config
+#==============================================================================
+cmd_config() {
+    local subcmd="${1:-}"
+    shift || true
+
+    case "$subcmd" in
+        init)
+            config_init_dirs
+            config_interactive_init
+            ;;
+        set)
+            local key="${1:-}"
+            local value="${2:-}"
+            if [[ -z "$key" || -z "$value" ]]; then
+                die "Usage: runner config set <key> <value>"
+            fi
+            config_init_dirs
+            config_set "$key" "$value"
+            ;;
+        get)
+            local key="${1:-}"
+            if [[ -z "$key" ]]; then
+                die "Usage: runner config get <key>"
+            fi
+            config_get "$key" 2>/dev/null || echo "(not set)"
+            ;;
+        list)
+            config_init_dirs
+            config_list
+            ;;
+        "")
+            config_init_dirs
+            config_list
+            ;;
+        *)
+            die "Unknown config subcommand: $subcmd (use: init, set, get, list)"
+            ;;
+    esac
+}
+
+#==============================================================================
+# Command: daemon
+#==============================================================================
+cmd_daemon() {
+    local interval="" mode="" notify=false auto_queue=false interactive_mode=false
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --interval)     interval="$2"; shift 2 ;;
+            --mode)         mode="$2"; shift 2 ;;
+            --notify)       notify=true; shift ;;
+            --auto-queue)   auto_queue=true; shift ;;
+            --interactive)  interactive_mode=true; shift ;;
+            *)              die "Unknown option: $1" ;;
+        esac
+    done
+
+    config_validate || exit 1
+
+    if [[ -z "$interval" ]]; then
+        interval=$(config_get "daemon.interval")
+    fi
+
+    if [[ -z "$mode" ]]; then
+        if [[ "$notify" == "true" ]]; then
+            mode="notify"
+        elif [[ "$auto_queue" == "true" ]]; then
+            mode="auto-queue"
+        elif [[ "$interactive_mode" == "true" ]]; then
+            mode="interactive"
+        else
+            mode=$(config_get "daemon.mode")
+        fi
+    fi
+
+    log_header "Emon's Runners Daemon"
+    log_info "Interval: ${interval}s | Mode: $mode"
+    log_info "Press Ctrl+C to stop"
+    echo ""
+
+    while true; do
+        log_step "DAEMON" "Scanning for new tickets... ($(date '+%H:%M:%S'))"
+
+        local response
+        response=$(jira_search_issues "" "50") || {
+            log_error "Failed to fetch tickets, will retry next interval"
+            sleep "$interval"
+            continue
+        }
+
+        local new_tickets=()
+        local keys
+        keys=$(jira_parse_issue_keys "$response")
+
+        while read -r key; do
+            [[ -n "$key" ]] || continue
+            if seen_tickets_is_new "$key"; then
+                new_tickets+=("$key")
+                seen_tickets_mark "$key"
+            fi
+        done <<< "$keys"
+
+        if (( ${#new_tickets[@]} == 0 )); then
+            log_info "No new tickets found"
+        else
+            log_info "Found ${#new_tickets[@]} new ticket(s): ${new_tickets[*]}"
+
+            case "$mode" in
+                notify)
+                    if command -v notify-send &>/dev/null; then
+                        notify-send "Emon's Runners" "New tickets: ${new_tickets[*]}" 2>/dev/null || true
+                    fi
+                    echo -e "  ${YELLOW}New tickets:${RESET} ${new_tickets[*]}"
+                    ;;
+                auto-queue)
+                    for key in "${new_tickets[@]}"; do
+                        local summary
+                        summary=$(echo "$response" | jq -r --arg k "$key" '.issues[] | select(.key == $k) | .fields.summary // "No summary"')
+                        queue_add "$key" "$summary"
+                        log_info "Queued: $key"
+                    done
+                    ;;
+                interactive)
+                    if is_kitty_terminal; then
+                        kitty @ launch --type=window --title="Emon's Runners: New Tickets" \
+                            "$0" scan --auto-work 2>/dev/null || {
+                            log_warn "Could not open Kitty window, falling back to log"
+                        }
+                    else
+                        echo -e "  ${YELLOW}New tickets need review:${RESET} ${new_tickets[*]}"
+                        echo "  Run: runner scan"
+                    fi
+                    ;;
+            esac
+        fi
+
+        sleep "$interval"
+    done
+}
+
+#==============================================================================
+# Command: run-queue
+#==============================================================================
+cmd_run_queue() {
+    local parallel=1
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --parallel) parallel="$2"; shift 2 ;;
+            *)          die "Unknown option: $1" ;;
+        esac
+    done
+
+    config_validate || exit 1
+
+    log_header "Processing Queue"
+
+    # Snapshot all pending items upfront to avoid races between workers
+    local -a pending=()
+    while true; do
+        local next_id
+        next_id=$(queue_next) || break
+        queue_mark_processing "$next_id"
+        pending+=("$next_id")
+    done
+
+    if (( ${#pending[@]} == 0 )); then
+        log_info "Queue is empty"
+        return 0
+    fi
+
+    log_info "Queued: ${#pending[@]} ticket(s) | Concurrency: $parallel"
+
+    if (( parallel <= 1 )); then
+        # Sequential processing (original behaviour)
+        local processed=0
+        for id in "${pending[@]}"; do
+            log_info "Processing: $id"
+            cmd_work "$id" && {
+                queue_mark_done "$id"
+                processed=$((processed + 1))
+            } || {
+                log_error "Failed to process $id"
+            }
+        done
+        log_success "Processed $processed / ${#pending[@]} ticket(s) from queue"
+        return 0
+    fi
+
+    # Parallel processing — each ticket gets its own tmux session via cmd_work
+    for id in "${pending[@]}"; do
+        cmd_work "$id"
+    done
+
+    echo ""
+    log_info "All queued tickets launched in tmux sessions."
+    log_info "View sessions: runner sessions"
+    echo ""
+}
+
+#==============================================================================
+# Command: cleanup
+#==============================================================================
+cmd_cleanup() {
+    local repo_root
+    repo_root=$(ensure_repo_root)
+
+    config_init_dirs
+
+    log_header "Cleanup"
+
+    worktree_cleanup_all "$repo_root" "$STATE_DIR"
+}
+
+#==============================================================================
+# Command: sessions
+#==============================================================================
+cmd_sessions() {
+    local subcmd="${1:-list}"
+    shift || true
+
+    case "$subcmd" in
+        list)
+            local sessions
+            sessions=$(tmux_list_sessions 2>/dev/null || true)
+            if [[ -z "$sessions" ]]; then
+                log_info "No active runner sessions"
+                return 0
+            fi
+            log_header "Runner Sessions"
+            echo "$sessions" | while read -r line; do
+                echo "  $line"
+            done
+            echo ""
+            ;;
+        kill)
+            local target="${1:-}"
+            if [[ -z "$target" ]]; then
+                die "Usage: runner sessions kill <session-name|JIRA-ID>"
+            fi
+            # If just a JIRA ID, convert to session name
+            if [[ "$target" != runner-* ]]; then
+                target="runner-${target}"
+            fi
+            tmux_kill_session "$target"
+            ;;
+        kill-all)
+            local sessions
+            sessions=$(tmux_list_sessions 2>/dev/null || true)
+            if [[ -z "$sessions" ]]; then
+                log_info "No active runner sessions"
+                return 0
+            fi
+            echo "$sessions" | while read -r line; do
+                local name
+                name=$(echo "$line" | cut -d: -f1)
+                tmux_kill_session "$name"
+            done
+            log_success "All runner sessions killed"
+            ;;
+        *)
+            die "Unknown sessions subcommand: $subcmd (use: list, kill, kill-all)"
+            ;;
+    esac
+}
+
+#==============================================================================
+# Command: crab
+#==============================================================================
+cmd_crab() {
+    local tracker="${RUNNER_DIR}/crab-tracker.py"
+    if [[ ! -f "$tracker" ]]; then
+        die "Crab tracker not found at: $tracker"
+    fi
+    python3 "$tracker"
+}
+
+#==============================================================================
+# Command: version
+#==============================================================================
+cmd_version() {
+    echo "Emon's Runners v${RUNNER_VERSION}"
+}
+
+#==============================================================================
+# Main Router
+#==============================================================================
+main() {
+    local command="${1:-}"
+    shift || true
+
+    case "$command" in
+        scan)       cmd_scan "$@" ;;
+        work)       cmd_work "$@" ;;
+        work-all)   cmd_work_all "$@" ;;
+        status)     cmd_status "$@" ;;
+        config)     cmd_config "$@" ;;
+        daemon)     cmd_daemon "$@" ;;
+        run-queue)  cmd_run_queue "$@" ;;
+        cleanup)    cmd_cleanup "$@" ;;
+        sessions)   cmd_sessions "$@" ;;
+        crab)       cmd_crab "$@" ;;
+        version|-v|--version) cmd_version ;;
+        help|-h|--help) usage ;;
+        "")         usage ;;
+        *)          die "Unknown command: $command. Run 'runner --help' for usage." ;;
+    esac
+}
+
+main "$@"

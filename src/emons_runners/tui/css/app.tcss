@@ -1,0 +1,153 @@
+/* Emon's Runners — Textual Stylesheet */
+
+/* ─── Global ─── */
+
+Screen {
+    background: $surface;
+}
+
+/* ─── Main Menu ─── */
+
+#menu-container {
+    align: center middle;
+    width: 100%;
+    height: 100%;
+}
+
+#menu-box {
+    width: 50;
+    height: auto;
+    border: round $primary;
+    padding: 1 2;
+    background: $surface;
+}
+
+#menu-title {
+    text-align: center;
+    text-style: bold;
+    color: $text;
+    margin-bottom: 1;
+}
+
+#menu-version {
+    text-align: center;
+    color: $text-muted;
+    margin-bottom: 1;
+}
+
+.menu-item {
+    width: 100%;
+    height: 3;
+    padding: 0 2;
+    content-align: left middle;
+    background: $surface;
+}
+
+.menu-item:hover {
+    background: $boost;
+}
+
+.menu-item:focus {
+    background: $accent;
+    color: $text;
+    text-style: bold;
+}
+
+.menu-item .hotkey {
+    color: $warning;
+    text-style: bold;
+}
+
+#status-bar {
+    dock: bottom;
+    height: 1;
+    background: $primary;
+    color: $text;
+    padding: 0 2;
+    content-align: center middle;
+}
+
+/* ─── Screens ─── */
+
+.screen-title {
+    text-align: center;
+    text-style: bold;
+    padding: 1;
+    color: $text;
+}
+
+.screen-container {
+    padding: 1 2;
+}
+
+/* ─── Scan / Work Screen ─── */
+
+#quick-input {
+    dock: top;
+    height: 3;
+    padding: 0 1;
+}
+
+#ticket-table {
+    height: 1fr;
+}
+
+/* ─── View Tasks Screen ─── */
+
+#sessions-panel {
+    height: 1fr;
+    border: round $primary;
+    padding: 1;
+}
+
+#queue-panel {
+    height: auto;
+    max-height: 12;
+    border: round $accent;
+    padding: 1;
+}
+
+/* ─── Crab Screen ─── */
+
+#crab-header {
+    dock: top;
+    height: 2;
+    background: $primary;
+    content-align: center middle;
+    text-style: bold;
+}
+
+#crab-stats {
+    dock: top;
+    height: 1;
+    background: $primary;
+    content-align: center middle;
+}
+
+#crab-canvas {
+    width: 100%;
+    height: 1fr;
+}
+
+/* ─── Config Screen ─── */
+
+#config-table {
+    height: 1fr;
+}
+
+/* ─── Music Screen ─── */
+
+#music-status {
+    text-align: center;
+    padding: 2;
+    text-style: bold;
+}
+
+/* ─── Log Panel ─── */
+
+#log-panel {
+    height: 1fr;
+    border: round $primary;
+    padding: 0 1;
+    overflow-y: scroll;
+}
